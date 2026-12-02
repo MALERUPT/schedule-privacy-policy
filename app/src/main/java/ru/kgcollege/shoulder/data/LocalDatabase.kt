@@ -14,8 +14,13 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.google.gson.Gson
+import com.google.gson.JsonParseException
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import retrofit2.HttpException
+import java.io.IOException
 import java.time.LocalDate
 import java.time.temporal.TemporalAdjusters
 import java.time.DayOfWeek
@@ -103,6 +108,11 @@ abstract class LocalDatabase : RoomDatabase() {
 }
 
 class ScheduleRepository(private val dao: LocalDao, private val api: ScheduleService = ApiClient.service) {
+    private companion object {
+        const val MAX_API_ATTEMPTS = 5
+        const val RETRY_DELAY_BASE_MS = 500L
+    }
+
     private val gson = Gson()
     private val lessonsType = object : TypeToken<List<LessonDto>>() {}.type
     private val stringsType = object : TypeToken<List<String>>() {}.type
@@ -110,18 +120,39 @@ class ScheduleRepository(private val dao: LocalDao, private val api: ScheduleSer
     @Volatile var offlineMode: Boolean = false
     val profile = dao.profile()
     val groups = dao.groups()
-    suspend fun teachers(): List<String> = cachedList("teachers", stringsType) { api.teachers().teachers }
+    suspend fun teachers(): List<String> = cachedList("teachers", stringsType) { apiRequest { api.teachers().teachers } }
     suspend fun availableGroups(): List<String> = cachedList("groups", stringsType) {
-        api.groups().groupNames.filterNot { it.equals("Дисциплина/МДК", true) }
+        apiRequest { api.groups().groupNames.filterNot { it.equals("Дисциплина/МДК", true) } }
     }
-    suspend fun classrooms(building: Int): List<ClassroomDto> = cachedList("classrooms:$building", classroomsType) { api.classrooms(building).classrooms }
+    suspend fun classrooms(building: Int): List<ClassroomDto> = cachedList("classrooms:$building", classroomsType) { apiRequest { api.classrooms(building).classrooms } }
     private suspend fun <T> cachedList(key: String, type: java.lang.reflect.Type, request: suspend () -> T): T {
         if (offlineMode) return readList(key, type) ?: throw java.io.IOException("В локальной базе нет сохранённого списка «$key».")
         return try {
             request().also { value -> dao.saveApiList(ApiListCacheEntity(key, gson.toJson(value), System.currentTimeMillis())) }
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             readList(key, type) ?: throw error
         }
+    }
+    private suspend fun <T> apiRequest(request: suspend () -> T): T {
+        var lastError: Exception? = null
+        repeat(MAX_API_ATTEMPTS) { attemptIndex ->
+            try {
+                return request()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastError = error
+                if (attemptIndex == MAX_API_ATTEMPTS - 1 || !error.isRetryableApiFailure()) throw error
+                delay(RETRY_DELAY_BASE_MS * (1L shl attemptIndex))
+            }
+        }
+        throw lastError ?: IOException("API request failed without an exception")
+    }
+    private fun Exception.isRetryableApiFailure(): Boolean = when (this) {
+        is IOException, is JsonParseException -> true
+        is HttpException -> code() == 408 || code() == 429 || code() in 500..599
+        else -> false
     }
     private suspend fun <T> readList(key: String, type: java.lang.reflect.Type): T? =
         dao.apiList(key)?.let { gson.fromJson<T>(it.payloadJson, type) }
@@ -144,13 +175,14 @@ class ScheduleRepository(private val dao: LocalDao, private val api: ScheduleSer
         archiveExpiredWeeks()
         return try {
             if (offlineMode) throw java.io.IOException("Offline debug mode is active.")
-            val clean = request().filter { it.visible() }.sortedWith(compareBy<LessonDto> { it.date }.thenBy { it.number })
+            val clean = apiRequest(request).filter { it.visible() }.sortedWith(compareBy<LessonDto> { it.date }.thenBy { it.number })
             clean.groupBy { weekStart(it.date) }.forEach { (week, items) ->
                 dao.saveCachedWeek(CachedWeekEntity(owner, week, gson.toJson(items), System.currentTimeMillis()))
             }
             archiveExpiredWeeks()
             clean
         } catch (error: Exception) {
+            if (error is CancellationException) throw error
             val cached = dao.latestCachedWeek(owner) ?: throw error
             gson.fromJson<List<LessonDto>>(cached.payloadJson, lessonsType).orEmpty()
         }
@@ -185,4 +217,3 @@ class ScheduleRepository(private val dao: LocalDao, private val api: ScheduleSer
     private fun weekStart(isoDate: String): String = LocalDate.parse(isoDate.take(10))
         .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString()
 }
-

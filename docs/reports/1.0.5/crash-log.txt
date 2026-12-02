@@ -1,0 +1,11 @@
+W/lerupt.schedule(6293): Unexpected CPU variant for x86: x86_64.
+D/AndroidRuntime(6293): Shutting down VM
+E/AndroidRuntime(6293): FATAL EXCEPTION: main
+E/AndroidRuntime(6293): Process: com.malerupt.schedule, PID: 6293
+E/AndroidRuntime(6293): java.lang.RuntimeException: Unable to start activity ComponentInfo{com.malerupt.schedule/ru.kgcollege.shoulder.MainActivity}: java.lang.IllegalStateException: TypeToken must be created with a type argument: new TypeToken<...>() {}; When using code shrinkers (ProGuard, R8, ...) make sure that generic signatures are preserved.
+E/AndroidRuntime(6293): Caused by: java.lang.IllegalStateException: TypeToken must be created with a type argument: new TypeToken<...>() {}; When using code shrinkers (ProGuard, R8, ...) make sure that generic signatures are preserved.
+E/AndroidRuntime(6293):     at B1.a.<init>(SourceFile:10)
+E/AndroidRuntime(6293):     at C2.B.<init>(Unknown Source:34)
+E/AndroidRuntime(6293):     at B2.f.c(Unknown Source:104)
+E/AndroidRuntime(6293):     at D1.m.getValue(Unknown Source:20)
+E/AndroidRuntime(6293):     at ru.kgcollege.shoulder.MainActivity.onCreate(Unknown Source:17)

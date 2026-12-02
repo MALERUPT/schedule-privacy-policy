@@ -35,6 +35,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.Image
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
@@ -92,6 +93,9 @@ fun ScheduleApp() {
     var role by remember { mutableStateOf("Преподаватель") }
     var selectedName by remember { mutableStateOf("") }
     var choices by remember { mutableStateOf<List<String>>(emptyList()) }
+    var choicesLoading by remember { mutableStateOf(false) }
+    var choicesError by remember { mutableStateOf<String?>(null) }
+    var choicesRetry by remember { mutableIntStateOf(0) }
     var screen by remember { mutableStateOf(Screen.PERSONAL) }
     var priorScreen by remember { mutableStateOf(Screen.SEARCH) }
     var searchTarget by remember { mutableStateOf<ScheduleTarget?>(null) }
@@ -150,12 +154,26 @@ fun ScheduleApp() {
             calendarPermissionLauncher.launch(arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR))
         } else calendarReady = true
     }
-    LaunchedEffect(onboarding, role, privacyAccepted) {
+    LaunchedEffect(onboarding, role, privacyAccepted, choicesRetry) {
         if (!privacyAccepted) return@LaunchedEffect
         if (onboarding == 2) {
-            runCatching { if (role == "Преподаватель") repo.teachers() else repo.availableGroups() }
-                .onSuccess { choices = it; if (selectedName !in it) selectedName = "" }
-                .onFailure { choices = emptyList() }
+            choicesLoading = true
+            choicesError = null
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    if (role == "Преподаватель") repo.teachers() else repo.availableGroups()
+                }.distinct()
+                choices = loaded
+                if (selectedName !in loaded) selectedName = ""
+                if (loaded.isEmpty()) choicesError = "Сервер вернул пустой список. Попробуйте загрузить ещё раз."
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                choices = emptyList()
+                choicesError = error.message?.takeIf { it.isNotBlank() }
+                    ?: "Не удалось прочитать список с сервера. Проверьте подключение и повторите загрузку."
+            } finally {
+                choicesLoading = false
+            }
         }
     }
     LaunchedEffect(category, building, privacyAccepted) {
@@ -209,7 +227,9 @@ fun ScheduleApp() {
     if (onboarding < 3) {
         OnboardingScreen(
             step = onboarding, role = role, selectedName = selectedName, choices = choices,
-            onRole = { role = it; selectedName = "" }, onName = { selectedName = it },
+            choicesLoading = choicesLoading, choicesError = choicesError,
+            onRetryChoices = { choicesRetry++ },
+            onRole = { role = it; selectedName = ""; choices = emptyList(); choicesError = null }, onName = { selectedName = it },
             onContinue = {
                 if (onboarding < 2) onboarding++
                 else if (selectedName.isNotBlank()) scope.launch {
@@ -343,8 +363,9 @@ private fun PrivacyGate(policyText: String, consentText: String, policyAlreadyAc
 
 @Composable
 private fun OnboardingScreen(
-    step: Int, role: String, selectedName: String, choices: List<String>, onRole: (String) -> Unit,
-    onName: (String) -> Unit, onContinue: () -> Unit
+    step: Int, role: String, selectedName: String, choices: List<String>,
+    choicesLoading: Boolean, choicesError: String?, onRetryChoices: () -> Unit,
+    onRole: (String) -> Unit, onName: (String) -> Unit, onContinue: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
     var picker by remember { mutableStateOf(false) }
@@ -405,7 +426,33 @@ private fun OnboardingScreen(
                     Spacer(Modifier.height(14.dp))
                     Text(if (role == "Преподаватель") "Ваше ФИО" else "Ваша группа", Modifier.fillMaxWidth(), color = Secondary, fontSize = 12.sp)
                     Box {
-                        OneUiSelectionField(selectedName, if (choices.isEmpty()) "Загрузка списка…" else "Поиск или выберите") { picker = true }
+                        OneUiSelectionField(
+                            selectedName,
+                            when {
+                                choicesLoading -> "Загружаем список…"
+                                choicesError != null -> "Список не загружен · нажмите для повтора"
+                                choices.isEmpty() -> "Список пока пуст"
+                                else -> "Поиск или выберите"
+                            }
+                        ) { picker = true }
+                    }
+                    if (choicesLoading || choicesError != null || choices.isEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                when {
+                                    choicesLoading -> "Получаем список с сервера колледжа…"
+                                    choicesError != null -> choicesError
+                                    else -> "В списке пока нет вариантов."
+                                },
+                                Modifier.weight(1f), color = if (choicesError != null) Color(0xFFB3261E) else Secondary,
+                                fontSize = 12.sp, lineHeight = 16.sp
+                            )
+                            if (!choicesLoading) TextButton(onClick = onRetryChoices) { Text("Повторить") }
+                        }
                     }
                     if (picker) {
                         AlertDialog(
@@ -420,10 +467,20 @@ private fun OnboardingScreen(
                                         shape = RoundedCornerShape(18.dp)
                                     )
                                     Spacer(Modifier.height(8.dp))
-                                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                                        items(choices.filter { it.contains(choiceQuery, true) }.take(100)) { item ->
-                                            Text(item, Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { onName(item); picker = false }.padding(14.dp), color = Ink)
-                                            HorizontalDivider(color = Background)
+                                    when {
+                                        choicesLoading -> Box(Modifier.fillMaxWidth().height(100.dp), Alignment.Center) { CircularProgressIndicator(color = Brand) }
+                                        choicesError != null -> Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text(choicesError, color = Color(0xFFB3261E), fontSize = 13.sp)
+                                            TextButton(onClick = onRetryChoices) { Text("Повторить загрузку") }
+                                        }
+                                        choices.isEmpty() -> Text("Список пуст", Modifier.padding(12.dp), color = Secondary)
+                                        else -> LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                                            val filtered = choices.filter { it.contains(choiceQuery, true) }.take(100)
+                                            if (filtered.isEmpty()) item { Text("Ничего не найдено", Modifier.padding(12.dp), color = Secondary) }
+                                            items(filtered) { item ->
+                                                Text(item, Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { onName(item); picker = false }.padding(14.dp), color = Ink)
+                                                HorizontalDivider(color = Background)
+                                            }
                                         }
                                     }
                                 }
@@ -820,4 +877,3 @@ private fun EmptyPanel(message: String, action: String?, onAction: (() -> Unit)?
         if (action != null && onAction != null) { Spacer(Modifier.height(14.dp)); Button(onAction, colors = ButtonDefaults.buttonColors(containerColor = Brand)) { Text(action) } }
     }
 }
-
