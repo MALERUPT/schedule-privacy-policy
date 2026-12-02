@@ -1,0 +1,10 @@
+.gradle/
+local.properties
+**/build/
+*.iml
+.idea/
+
+# Private Android release signing material
+app/*.jks
+app/keystore.properties
+
